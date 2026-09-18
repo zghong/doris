@@ -238,9 +238,9 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         if (targetTable.isPartitionDistributed() || targetTable.getPartitionInfo().enableAutomaticPartition()) {
             DistributionInfo distributionInfo = targetTable.getDefaultDistributionInfo();
             if (distributionInfo instanceof HashDistributionInfo) {
-                // Do not enable shuffle for duplicate key tables when its tablet num is less than threshold.
+                // Do not enable shuffle for duplicate key tables when the target tablet num is less than threshold.
                 if (targetTable.getKeysType() == KeysType.DUP_KEYS) {
-                    final long partitionNums = Math.max(targetTable.getPartitionInfo().getAllPartitions().size(), 1);
+                    final long partitionNums = getTargetPartitionNumForShuffle();
                     final long tabletNums = partitionNums * distributionInfo.getBucketNum();
                     if (tabletNums < Config.min_tablets_for_dup_table_shuffle) {
                         return PhysicalProperties.ANY;
@@ -255,6 +255,18 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         } else {
             return PhysicalProperties.GATHER;
         }
+    }
+
+    private long getTargetPartitionNumForShuffle() {
+        if (!partitionIds.isEmpty()) {
+            return partitionIds.size();
+        }
+        if (targetTable.getPartitionInfo().enableAutomaticPartition()) {
+            // Automatic partition inserts do not know the target partitions until runtime. Existing historical
+            // partitions are unrelated to the current insert, so estimate one target partition here.
+            return 1;
+        }
+        return Math.max(targetTable.getPartitionInfo().getAllPartitions().size(), 1);
     }
 
     @Override

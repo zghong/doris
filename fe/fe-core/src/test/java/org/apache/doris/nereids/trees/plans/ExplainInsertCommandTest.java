@@ -29,6 +29,7 @@ import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapTableSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.planner.PlanFragment;
@@ -93,6 +94,32 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 + "    \"replication_num\"=\"1\"\n"
                 + ")");
 
+        createTable("create table auto_partition_target (\n"
+                + "    k1 int,\n"
+                + "    dt date\n"
+                + ")\n"
+                + "duplicate key(k1)\n"
+                + "auto partition by list(dt) (\n"
+                + "    partition p1 values in ('2026-08-01'),\n"
+                + "    partition p2 values in ('2026-08-02'),\n"
+                + "    partition p3 values in ('2026-08-03')\n"
+                + ")\n"
+                + "distributed by hash(k1) buckets 32\n"
+                + "properties(\"replication_num\"=\"1\")");
+
+        createTable("create table partition_target (\n"
+                + "    k1 int,\n"
+                + "    dt date\n"
+                + ")\n"
+                + "duplicate key(k1)\n"
+                + "partition by list(dt) (\n"
+                + "    partition p1 values in ('2026-08-01'),\n"
+                + "    partition p2 values in ('2026-08-02'),\n"
+                + "    partition p3 values in ('2026-08-03')\n"
+                + ")\n"
+                + "distributed by hash(k1) buckets 32\n"
+                + "properties(\"replication_num\"=\"1\")");
+
         createTable("create table agg_have_dup_base(\n"
                 + "    k1 int null,\n"
                 + "    k2 int not null,\n"
@@ -135,6 +162,22 @@ public class ExplainInsertCommandTest extends TestWithFeService {
         Assertions.assertEquals(6, getOutputFragment(sql).getOutputExprs().size());
         sql = "explain insert into agg_have_dup_base values(-4, -4, -4, 'd')";
         Assertions.assertEquals(9, getOutputFragment(sql).getOutputExprs().size());
+    }
+
+    @Test
+    public void testDuplicateKeyShuffleUsesTargetPartitions() throws Exception {
+        Assertions.assertSame(PhysicalProperties.ANY,
+                getOlapTableSink("explain insert into auto_partition_target "
+                        + "select 1, '2026-08-01'").getRequirePhysicalProperties());
+        Assertions.assertSame(PhysicalProperties.ANY,
+                getOlapTableSink("explain insert into auto_partition_target partition(p1) "
+                        + "select 1, '2026-08-01'").getRequirePhysicalProperties());
+        Assertions.assertSame(PhysicalProperties.TABLET_ID_SHUFFLE,
+                getOlapTableSink("explain insert into auto_partition_target partition(p1, p2) "
+                        + "select 1, '2026-08-01'").getRequirePhysicalProperties());
+        Assertions.assertSame(PhysicalProperties.TABLET_ID_SHUFFLE,
+                getOlapTableSink("explain insert into partition_target "
+                        + "select 1, '2026-08-01'").getRequirePhysicalProperties());
     }
 
     @Test
@@ -233,6 +276,15 @@ public class ExplainInsertCommandTest extends TestWithFeService {
         explainString = sqlStmtExecutor.planner()
                 .getExplainString(new ExplainOptions(ExplainLevel.VERBOSE, false));
         Assertions.assertEquals("", explainString);
+    }
+
+    private PhysicalOlapTableSink<?> getOlapTableSink(String sql) throws Exception {
+        StatementScopeIdGenerator.clear();
+        StatementContext statementContext = MemoTestUtils.createStatementContext(connectContext, sql);
+        NereidsPlanner planner = new NereidsPlanner(statementContext);
+        LogicalPlan logicalPlan = (LogicalPlan) ((Explainable) (((ExplainCommand) parser.parseSingle(sql))
+                .getLogicalPlan())).getExplainPlan(connectContext);
+        return (PhysicalOlapTableSink<?>) planner.planWithLock(logicalPlan, PhysicalProperties.ANY);
     }
 
     private PlanFragment getOutputFragment(String sql) throws Exception {
