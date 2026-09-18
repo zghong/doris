@@ -365,9 +365,6 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         for (List<NamedExpression> row : rows) {
             ImmutableList.Builder<Literal> partitionKey = ImmutableList.builder();
             for (int outputIndex : partitionColumnIndexes) {
-                if (outputIndex >= row.size()) {
-                    return TargetTabletEstimate.UNKNOWN;
-                }
                 Optional<Literal> literal =
                         ExpressionUtils.checkConstantExpr(row.get(outputIndex), Optional.empty());
                 if (!literal.isPresent()) {
