@@ -121,6 +121,8 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 + ")\n"
                 + "distributed by hash(k1) buckets 32\n"
                 + "properties(\"replication_num\"=\"1\")");
+        executeSql("alter table auto_partition_target add partition p4 values in ('2026-08-04') "
+                + "distributed by hash(k1) buckets 16");
 
         createTable("create table partition_target (\n"
                 + "    k1 int,\n"
@@ -183,6 +185,7 @@ public class ExplainInsertCommandTest extends TestWithFeService {
 
     @Test
     public void testDuplicateKeyShuffleUsesTargetPartitions() throws Exception {
+        // Statically derivable single-row and VALUES inputs use only the partitions reached by their constants.
         Assertions.assertSame(PhysicalProperties.ANY,
                 getOlapTableSink("explain insert into auto_partition_target "
                         + "select 1, '2026-08-01'").getRequirePhysicalProperties());
@@ -190,6 +193,11 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 + "(1, '2026-08-01'), (2, '2026-08-02')");
         Assertions.assertSame(PhysicalProperties.TABLET_ID_SHUFFLE,
                 valuesSink.getRequirePhysicalProperties());
+        Assertions.assertSame(PhysicalProperties.ANY,
+                getOlapTableSink("explain insert into auto_partition_target values "
+                        + "(1, '2026-08-01'), (2, '2026-08-04')").getRequirePhysicalProperties());
+
+        // Explicit partitions are exact and use each partition's actual bucket count.
         Assertions.assertSame(PhysicalProperties.ANY,
                 getOlapTableSink("explain insert into auto_partition_target partition(p1) "
                         + "select 1, '2026-08-01'").getRequirePhysicalProperties());
@@ -199,6 +207,9 @@ public class ExplainInsertCommandTest extends TestWithFeService {
         Assertions.assertSame(PhysicalProperties.ANY,
                 getOlapTableSink("explain insert into partition_target "
                         + "select 1, '2026-08-01'").getRequirePhysicalProperties());
+
+        // Unknown source statistics do not force the optional DUP shuffle. Reliable NDV statistics can estimate two
+        // target partitions and reach the 64-tablet threshold.
         PhysicalOlapTableSink<?> unknownStatsSink = getOlapTableSink(
                 "explain insert into partition_target select * from partition_source");
         Assertions.assertSame(PhysicalProperties.ANY, unknownStatsSink.getRequirePhysicalProperties());

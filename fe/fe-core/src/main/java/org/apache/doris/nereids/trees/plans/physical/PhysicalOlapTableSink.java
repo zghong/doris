@@ -17,12 +17,18 @@
 
 package org.apache.doris.nereids.trees.plans.physical;
 
+import org.apache.doris.analysis.PartitionValue;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.DistributionInfo;
 import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.ListPartitionInfo;
+import org.apache.doris.catalog.ListPartitionItem;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.PartitionItem;
+import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.common.Config;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -51,6 +57,7 @@ import com.google.common.collect.ImmutableList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -248,6 +255,8 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
                 // historical partitions cannot reliably represent the partitions written by the current insert.
                 if (targetTable.getKeysType() == KeysType.DUP_KEYS) {
                     TargetTabletEstimate targetTabletEstimate = estimateTargetTabletNum();
+                    // Tablet-ID shuffle is optional for DUP tables. When the target scope is unknown, avoid making a
+                    // high-cost decision from unrelated historical partitions.
                     if (targetTabletEstimate.confidence == EstimateConfidence.UNKNOWN
                             || targetTabletEstimate.tabletNum < Config.min_tablets_for_dup_table_shuffle) {
                         return PhysicalProperties.ANY;
@@ -266,6 +275,8 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
 
     /** Estimate target tablets in descending confidence order. */
     private TargetTabletEstimate estimateTargetTabletNum() {
+        // An explicit PARTITION clause is exact, and each partition may have a different bucket count after
+        // MODIFY DISTRIBUTION.
         if (!partitionIds.isEmpty()) {
             long tabletNum = partitionIds.stream()
                     .mapToLong(partitionId -> targetTable.getPartition(partitionId)
@@ -274,35 +285,14 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
             return new TargetTabletEstimate(EstimateConfidence.EXACT, tabletNum);
         }
 
+        // Constant single-row and VALUES inputs can be resolved without relying on table statistics.
         Plan input = child();
         if (input instanceof PhysicalOneRowRelation) {
-            return new TargetTabletEstimate(EstimateConfidence.STATICALLY_DERIVED,
-                    targetTable.getDefaultDistributionInfo().getBucketNum());
+            return getStaticallyDerivedTargetTabletNum(
+                    ImmutableList.of(((PhysicalOneRowRelation) input).getProjects()));
         }
         if (input instanceof PhysicalUnion && input.children().isEmpty()) {
-            List<Integer> partitionColumnIndexes = getTargetPartitionColumnIndexes();
-            if (partitionColumnIndexes.isEmpty()) {
-                return TargetTabletEstimate.UNKNOWN;
-            }
-            Set<List<Literal>> partitionKeys = new HashSet<>();
-            for (List<NamedExpression> row : ((PhysicalUnion) input).getConstantExprsList()) {
-                ImmutableList.Builder<Literal> partitionKey = ImmutableList.builder();
-                for (int outputIndex : partitionColumnIndexes) {
-                    if (outputIndex >= row.size()) {
-                        return TargetTabletEstimate.UNKNOWN;
-                    }
-                    Optional<Literal> literal =
-                            ExpressionUtils.checkConstantExpr(row.get(outputIndex), Optional.empty());
-                    if (!literal.isPresent()) {
-                        return TargetTabletEstimate.UNKNOWN;
-                    }
-                    partitionKey.add(literal.get());
-                }
-                partitionKeys.add(partitionKey.build());
-            }
-            long tabletNum = partitionKeys.size()
-                    * (long) targetTable.getDefaultDistributionInfo().getBucketNum();
-            return new TargetTabletEstimate(EstimateConfidence.STATICALLY_DERIVED, tabletNum);
+            return getStaticallyDerivedTargetTabletNum(((PhysicalUnion) input).getConstantExprsList());
         }
 
         // This branch lacks row-count provenance and can clamp unknown scan counts to one. Leave zero/one to
@@ -313,7 +303,7 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         }
 
         List<Integer> partitionColumnIndexes = getTargetPartitionColumnIndexes();
-        if (partitionColumnIndexes.isEmpty()) {
+        if (partitionColumnIndexes.isEmpty() || !hasDirectPartitionExpressions()) {
             return TargetTabletEstimate.UNKNOWN;
         }
         double partitionNum = 1;
@@ -334,6 +324,96 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
                 * targetTable.getDefaultDistributionInfo().getBucketNum();
         long boundedTabletNum = tabletNum >= Long.MAX_VALUE ? Long.MAX_VALUE : (long) tabletNum;
         return new TargetTabletEstimate(EstimateConfidence.ESTIMATED, boundedTabletNum);
+    }
+
+    private TargetTabletEstimate getStaticallyDerivedTargetTabletNum(List<List<NamedExpression>> rows) {
+        PartitionInfo partitionInfo = targetTable.getPartitionInfo();
+        if (!(partitionInfo instanceof ListPartitionInfo) || !hasDirectPartitionExpressions()) {
+            return TargetTabletEstimate.UNKNOWN;
+        }
+        List<Integer> partitionColumnIndexes = getTargetPartitionColumnIndexes();
+        if (partitionColumnIndexes.isEmpty()) {
+            return TargetTabletEstimate.UNKNOWN;
+        }
+
+        Set<List<Literal>> partitionKeys = new HashSet<>();
+        for (List<NamedExpression> row : rows) {
+            ImmutableList.Builder<Literal> partitionKey = ImmutableList.builder();
+            for (int outputIndex : partitionColumnIndexes) {
+                if (outputIndex >= row.size()) {
+                    return TargetTabletEstimate.UNKNOWN;
+                }
+                Optional<Literal> literal =
+                        ExpressionUtils.checkConstantExpr(row.get(outputIndex), Optional.empty());
+                if (!literal.isPresent()) {
+                    return TargetTabletEstimate.UNKNOWN;
+                }
+                partitionKey.add(literal.get());
+            }
+            partitionKeys.add(partitionKey.build());
+        }
+
+        // Distinct constant partition keys can share an existing LIST partition. Count matched partitions once and
+        // use the default bucket count only for automatic partitions that do not exist yet.
+        Set<Long> matchedPartitionIds = new HashSet<>();
+        long newPartitionNum = 0;
+        for (List<Literal> partitionKey : partitionKeys) {
+            Optional<Long> partitionId = findListPartition(partitionInfo, partitionKey);
+            if (partitionId.isPresent()) {
+                matchedPartitionIds.add(partitionId.get());
+            } else if (partitionInfo.enableAutomaticPartition()) {
+                newPartitionNum++;
+            } else {
+                return TargetTabletEstimate.UNKNOWN;
+            }
+        }
+
+        long tabletNum = matchedPartitionIds.stream()
+                .mapToLong(partitionId -> targetTable.getPartition(partitionId)
+                        .getDistributionInfo().getBucketNum())
+                .sum();
+        tabletNum += newPartitionNum * targetTable.getDefaultDistributionInfo().getBucketNum();
+        return new TargetTabletEstimate(EstimateConfidence.STATICALLY_DERIVED, tabletNum);
+    }
+
+    private Optional<Long> findListPartition(PartitionInfo partitionInfo, List<Literal> literals) {
+        ImmutableList.Builder<PartitionValue> values = ImmutableList.builder();
+        for (Literal literal : literals) {
+            values.add(new PartitionValue(literal.toLegacyLiteral().getStringValue(), literal.isNullLiteral()));
+        }
+
+        PartitionKey partitionKey;
+        try {
+            partitionKey = PartitionKey.createListPartitionKey(values.build(), partitionInfo.getPartitionColumns());
+        } catch (org.apache.doris.common.AnalysisException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
+
+        Long defaultPartitionId = null;
+        for (Entry<Long, PartitionItem> entry : partitionInfo.getPartitionItemEntryList(false, false)) {
+            ListPartitionItem item = (ListPartitionItem) entry.getValue();
+            if (item.isDefaultPartition()) {
+                defaultPartitionId = entry.getKey();
+            } else if (item.getItems().contains(partitionKey)) {
+                return Optional.of(entry.getKey());
+            }
+        }
+        return Optional.ofNullable(defaultPartitionId);
+    }
+
+    private boolean hasDirectPartitionExpressions() {
+        List<Column> partitionColumns = targetTable.getPartitionInfo().getPartitionColumns();
+        if (partitionExprList.size() != partitionColumns.size()) {
+            return false;
+        }
+        for (int i = 0; i < partitionExprList.size(); i++) {
+            Expression partitionExpr = partitionExprList.get(i);
+            if (!(partitionExpr instanceof Slot)
+                    || !((Slot) partitionExpr).getName().equalsIgnoreCase(partitionColumns.get(i).getName())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private List<Integer> getTargetPartitionColumnIndexes() {
