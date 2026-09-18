@@ -25,6 +25,7 @@ import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
@@ -34,10 +35,16 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.statistics.model.ColumnStatistic;
+import org.apache.doris.statistics.model.ColumnStatisticBuilder;
+import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+
+import java.util.HashMap;
+import java.util.Map;
 
 public class ExplainInsertCommandTest extends TestWithFeService {
     private final NereidsParser parser = new NereidsParser();
@@ -94,6 +101,14 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 + "    \"replication_num\"=\"1\"\n"
                 + ")");
 
+        createTable("create table partition_source (\n"
+                + "    k1 int,\n"
+                + "    dt date\n"
+                + ")\n"
+                + "duplicate key(k1)\n"
+                + "distributed by hash(k1) buckets 1\n"
+                + "properties(\"replication_num\"=\"1\")");
+
         createTable("create table auto_partition_target (\n"
                 + "    k1 int,\n"
                 + "    dt date\n"
@@ -119,6 +134,8 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 + ")\n"
                 + "distributed by hash(k1) buckets 32\n"
                 + "properties(\"replication_num\"=\"1\")");
+        executeSql("alter table partition_target add partition p4 values in ('2026-08-04') "
+                + "distributed by hash(k1) buckets 16");
 
         createTable("create table agg_have_dup_base(\n"
                 + "    k1 int null,\n"
@@ -169,14 +186,38 @@ public class ExplainInsertCommandTest extends TestWithFeService {
         Assertions.assertSame(PhysicalProperties.ANY,
                 getOlapTableSink("explain insert into auto_partition_target "
                         + "select 1, '2026-08-01'").getRequirePhysicalProperties());
+        PhysicalOlapTableSink<?> valuesSink = getOlapTableSink("explain insert into auto_partition_target values "
+                + "(1, '2026-08-01'), (2, '2026-08-02')");
+        Assertions.assertSame(PhysicalProperties.TABLET_ID_SHUFFLE,
+                valuesSink.getRequirePhysicalProperties());
         Assertions.assertSame(PhysicalProperties.ANY,
                 getOlapTableSink("explain insert into auto_partition_target partition(p1) "
                         + "select 1, '2026-08-01'").getRequirePhysicalProperties());
         Assertions.assertSame(PhysicalProperties.TABLET_ID_SHUFFLE,
                 getOlapTableSink("explain insert into auto_partition_target partition(p1, p2) "
                         + "select 1, '2026-08-01'").getRequirePhysicalProperties());
-        Assertions.assertSame(PhysicalProperties.TABLET_ID_SHUFFLE,
+        Assertions.assertSame(PhysicalProperties.ANY,
                 getOlapTableSink("explain insert into partition_target "
+                        + "select 1, '2026-08-01'").getRequirePhysicalProperties());
+        PhysicalOlapTableSink<?> unknownStatsSink = getOlapTableSink(
+                "explain insert into partition_target select * from partition_source");
+        Assertions.assertSame(PhysicalProperties.ANY, unknownStatsSink.getRequirePhysicalProperties());
+
+        Map<Expression, ColumnStatistic> columnStatistics = new HashMap<>();
+        columnStatistics.put(unknownStatsSink.child().getOutput().get(1),
+                new ColumnStatisticBuilder(100)
+                        .setNdv(2)
+                        .setAvgSizeByte(4)
+                        .setNumNulls(0)
+                        .setDataSize(400)
+                        .setMinValue(1)
+                        .setMaxValue(2)
+                        .build());
+        ((AbstractPlan) unknownStatsSink.child()).setStatistics(new Statistics(100, columnStatistics));
+        Assertions.assertSame(PhysicalProperties.TABLET_ID_SHUFFLE,
+                unknownStatsSink.getRequirePhysicalProperties());
+        Assertions.assertSame(PhysicalProperties.ANY,
+                getOlapTableSink("explain insert into partition_target partition(p1, p4) "
                         + "select 1, '2026-08-01'").getRequirePhysicalProperties());
     }
 

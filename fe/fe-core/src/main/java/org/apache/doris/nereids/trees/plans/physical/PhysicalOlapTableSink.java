@@ -32,23 +32,28 @@ import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.algebra.Sink;
 import org.apache.doris.nereids.trees.plans.commands.info.DMLCommandType;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
+import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.Utils;
+import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.thrift.TPartialUpdateNewRowPolicy;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * physical olap table sink for insert command
@@ -238,11 +243,13 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         if (targetTable.isPartitionDistributed() || targetTable.getPartitionInfo().enableAutomaticPartition()) {
             DistributionInfo distributionInfo = targetTable.getDefaultDistributionInfo();
             if (distributionInfo instanceof HashDistributionInfo) {
-                // Do not enable shuffle for duplicate key tables when the target tablet num is less than threshold.
+                // Do not enable shuffle for duplicate key tables when the exact target tablet num is unknown or less
+                // than the threshold. Tablet-ID shuffle is an optimization for duplicate key tables, so avoid it when
+                // historical partitions cannot reliably represent the partitions written by the current insert.
                 if (targetTable.getKeysType() == KeysType.DUP_KEYS) {
-                    final long partitionNums = getTargetPartitionNumForShuffle();
-                    final long tabletNums = partitionNums * distributionInfo.getBucketNum();
-                    if (tabletNums < Config.min_tablets_for_dup_table_shuffle) {
+                    TargetTabletEstimate targetTabletEstimate = estimateTargetTabletNum();
+                    if (targetTabletEstimate.confidence == EstimateConfidence.UNKNOWN
+                            || targetTabletEstimate.tabletNum < Config.min_tablets_for_dup_table_shuffle) {
                         return PhysicalProperties.ANY;
                     }
                 }
@@ -257,16 +264,117 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         }
     }
 
-    private long getTargetPartitionNumForShuffle() {
+    /** Estimate target tablets in descending confidence order. */
+    private TargetTabletEstimate estimateTargetTabletNum() {
         if (!partitionIds.isEmpty()) {
-            return partitionIds.size();
+            long tabletNum = partitionIds.stream()
+                    .mapToLong(partitionId -> targetTable.getPartition(partitionId)
+                            .getDistributionInfo().getBucketNum())
+                    .sum();
+            return new TargetTabletEstimate(EstimateConfidence.EXACT, tabletNum);
         }
-        if (targetTable.getPartitionInfo().enableAutomaticPartition()) {
-            // Automatic partition inserts do not know the target partitions until runtime. Existing historical
-            // partitions are unrelated to the current insert, so estimate one target partition here.
-            return 1;
+
+        Plan input = child();
+        if (input instanceof PhysicalOneRowRelation) {
+            return new TargetTabletEstimate(EstimateConfidence.STATICALLY_DERIVED,
+                    targetTable.getDefaultDistributionInfo().getBucketNum());
         }
-        return Math.max(targetTable.getPartitionInfo().getAllPartitions().size(), 1);
+        if (input instanceof PhysicalUnion && input.children().isEmpty()) {
+            List<Integer> partitionColumnIndexes = getTargetPartitionColumnIndexes();
+            if (partitionColumnIndexes.isEmpty()) {
+                return TargetTabletEstimate.UNKNOWN;
+            }
+            Set<List<Literal>> partitionKeys = new HashSet<>();
+            for (List<NamedExpression> row : ((PhysicalUnion) input).getConstantExprsList()) {
+                ImmutableList.Builder<Literal> partitionKey = ImmutableList.builder();
+                for (int outputIndex : partitionColumnIndexes) {
+                    if (outputIndex >= row.size()) {
+                        return TargetTabletEstimate.UNKNOWN;
+                    }
+                    Optional<Literal> literal =
+                            ExpressionUtils.checkConstantExpr(row.get(outputIndex), Optional.empty());
+                    if (!literal.isPresent()) {
+                        return TargetTabletEstimate.UNKNOWN;
+                    }
+                    partitionKey.add(literal.get());
+                }
+                partitionKeys.add(partitionKey.build());
+            }
+            long tabletNum = partitionKeys.size()
+                    * (long) targetTable.getDefaultDistributionInfo().getBucketNum();
+            return new TargetTabletEstimate(EstimateConfidence.STATICALLY_DERIVED, tabletNum);
+        }
+
+        // This branch lacks row-count provenance and can clamp unknown scan counts to one. Leave zero/one to
+        // static inference; a count > 1 only excludes that ambiguity, not all upstream estimation errors.
+        Statistics inputStats = child().getStats();
+        if (inputStats == null || !Double.isFinite(inputStats.getRowCount()) || inputStats.getRowCount() <= 1) {
+            return TargetTabletEstimate.UNKNOWN;
+        }
+
+        List<Integer> partitionColumnIndexes = getTargetPartitionColumnIndexes();
+        if (partitionColumnIndexes.isEmpty()) {
+            return TargetTabletEstimate.UNKNOWN;
+        }
+        double partitionNum = 1;
+        for (int outputIndex : partitionColumnIndexes) {
+            ColumnStatistic columnStats = inputStats.findColumnStatistics(child().getOutput().get(outputIndex));
+            if (columnStats == null || columnStats.isUnKnown() || !Double.isFinite(columnStats.ndv)
+                    || columnStats.ndv < 0) {
+                return TargetTabletEstimate.UNKNOWN;
+            }
+            double columnNdv = Math.ceil(columnStats.ndv) + (columnStats.numNulls > 0 ? 1 : 0);
+            partitionNum = Math.min(inputStats.getRowCount(), partitionNum * Math.max(columnNdv, 1));
+        }
+
+        if (!targetTable.getPartitionInfo().enableAutomaticPartition()) {
+            partitionNum = Math.min(partitionNum, targetTable.getPartitionInfo().getAllPartitions().size());
+        }
+        double tabletNum = Math.ceil(partitionNum)
+                * targetTable.getDefaultDistributionInfo().getBucketNum();
+        long boundedTabletNum = tabletNum >= Long.MAX_VALUE ? Long.MAX_VALUE : (long) tabletNum;
+        return new TargetTabletEstimate(EstimateConfidence.ESTIMATED, boundedTabletNum);
+    }
+
+    private List<Integer> getTargetPartitionColumnIndexes() {
+        ImmutableList.Builder<Integer> indexes = ImmutableList.builder();
+        for (Column partitionColumn : targetTable.getPartitionInfo().getPartitionColumns()) {
+            int outputIndex = findTargetColumnIndex(partitionColumn);
+            if (outputIndex < 0 || outputIndex >= child().getOutput().size()) {
+                return ImmutableList.of();
+            }
+            indexes.add(outputIndex);
+        }
+        return indexes.build();
+    }
+
+    private int findTargetColumnIndex(Column targetColumn) {
+        for (int i = 0; i < targetTableSlots.size(); i++) {
+            if (targetTableSlots.get(i).getName().equalsIgnoreCase(targetColumn.getName())) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private enum EstimateConfidence {
+        EXACT,
+        STATICALLY_DERIVED,
+        ESTIMATED,
+        UNKNOWN
+    }
+
+    private static final class TargetTabletEstimate {
+        private static final TargetTabletEstimate UNKNOWN =
+                new TargetTabletEstimate(EstimateConfidence.UNKNOWN, 0);
+
+        private final EstimateConfidence confidence;
+        private final long tabletNum;
+
+        private TargetTabletEstimate(EstimateConfidence confidence, long tabletNum) {
+            this.confidence = confidence;
+            this.tabletNum = tabletNum;
+        }
     }
 
     @Override
