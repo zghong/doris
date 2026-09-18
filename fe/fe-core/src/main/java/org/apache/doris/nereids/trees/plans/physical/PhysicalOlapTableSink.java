@@ -40,9 +40,13 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.AbstractPlan;
+import org.apache.doris.nereids.trees.plans.GroupPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
+import org.apache.doris.nereids.trees.plans.algebra.EmptyRelation;
+import org.apache.doris.nereids.trees.plans.algebra.OneRowRelation;
 import org.apache.doris.nereids.trees.plans.algebra.Sink;
+import org.apache.doris.nereids.trees.plans.algebra.Union;
 import org.apache.doris.nereids.trees.plans.commands.info.DMLCommandType;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.ExpressionUtils;
@@ -250,13 +254,11 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         if (targetTable.isPartitionDistributed() || targetTable.getPartitionInfo().enableAutomaticPartition()) {
             DistributionInfo distributionInfo = targetTable.getDefaultDistributionInfo();
             if (distributionInfo instanceof HashDistributionInfo) {
-                // Do not enable shuffle for duplicate key tables when the exact target tablet num is unknown or less
+                // Do not enable shuffle for duplicate key tables when the target tablet num is unknown or less
                 // than the threshold. Tablet-ID shuffle is an optimization for duplicate key tables, so avoid it when
                 // historical partitions cannot reliably represent the partitions written by the current insert.
                 if (targetTable.getKeysType() == KeysType.DUP_KEYS) {
                     TargetTabletEstimate targetTabletEstimate = estimateTargetTabletNum();
-                    // Tablet-ID shuffle is optional for DUP tables. When the target scope is unknown, avoid making a
-                    // high-cost decision from unrelated historical partitions.
                     if (targetTabletEstimate.confidence == EstimateConfidence.UNKNOWN
                             || targetTabletEstimate.tabletNum < Config.min_tablets_for_dup_table_shuffle) {
                         return PhysicalProperties.ANY;
@@ -278,7 +280,7 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         // An explicit PARTITION clause is exact, and each partition may have a different bucket count after
         // MODIFY DISTRIBUTION.
         if (!partitionIds.isEmpty()) {
-            long tabletNum = partitionIds.stream()
+            long tabletNum = partitionIds.stream().distinct()
                     .mapToLong(partitionId -> targetTable.getPartition(partitionId)
                             .getDistributionInfo().getBucketNum())
                     .sum();
@@ -294,24 +296,38 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
             return new TargetTabletEstimate(EstimateConfidence.EXACT, tabletNum);
         }
 
-        // Constant single-row and VALUES inputs can be resolved without relying on table statistics.
+        // During property derivation the child is a GroupPlan, not the selected physical plan. Read constant
+        // relations from that memo group as well; otherwise the actual LIST buckets would only be used after costing.
         Plan input = child();
-        if (input instanceof PhysicalOneRowRelation) {
-            return getStaticallyDerivedTargetTabletNum(
-                    ImmutableList.of(((PhysicalOneRowRelation) input).getProjects()));
+        while (input instanceof PhysicalDistribute) {
+            input = input.child(0);
         }
-        if (input instanceof PhysicalUnion && input.children().isEmpty()) {
-            return getStaticallyDerivedTargetTabletNum(((PhysicalUnion) input).getConstantExprsList());
+        if (input instanceof GroupPlan) {
+            input = ((GroupPlan) input).getGroup().getFirstLogicalExpression().getPlan();
+        }
+        if (input instanceof EmptyRelation) {
+            return new TargetTabletEstimate(EstimateConfidence.STATICALLY_DERIVED, 0);
+        }
+        TargetTabletEstimate staticEstimate = TargetTabletEstimate.UNKNOWN;
+        if (input instanceof OneRowRelation) {
+            staticEstimate = getStaticallyDerivedTargetTabletNum(
+                    ImmutableList.of(((OneRowRelation) input).getProjects()), input);
+        } else if (input instanceof Union && input.children().isEmpty()) {
+            staticEstimate = getStaticallyDerivedTargetTabletNum(((Union) input).getConstantExprsList(), input);
+        }
+        if (staticEstimate.confidence != EstimateConfidence.UNKNOWN) {
+            return staticEstimate;
         }
 
-        // This branch lacks row-count provenance and can clamp unknown scan counts to one. Leave zero/one to
-        // static inference; a count > 1 only excludes that ambiguity, not all upstream estimation errors.
+        // This branch has no row-count provenance flag: scans can clamp an unknown count to one. Do not treat
+        // zero/one as reliable statistics here (known empty/constant inputs were handled above). A count > 1 only
+        // excludes that direct ambiguity, not all upstream estimation errors; NDV remains a performance heuristic.
         Statistics inputStats = child().getStats();
         if (inputStats == null || !Double.isFinite(inputStats.getRowCount()) || inputStats.getRowCount() <= 1) {
             return TargetTabletEstimate.UNKNOWN;
         }
 
-        List<Integer> partitionColumnIndexes = getTargetPartitionColumnIndexes();
+        List<Integer> partitionColumnIndexes = getTargetPartitionColumnIndexes(child());
         if (partitionColumnIndexes.isEmpty() || !hasDirectPartitionExpressions()) {
             return TargetTabletEstimate.UNKNOWN;
         }
@@ -319,7 +335,7 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         for (int outputIndex : partitionColumnIndexes) {
             ColumnStatistic columnStats = inputStats.findColumnStatistics(child().getOutput().get(outputIndex));
             if (columnStats == null || columnStats.isUnKnown() || !Double.isFinite(columnStats.ndv)
-                    || columnStats.ndv < 0) {
+                    || columnStats.ndv < 0 || !Double.isFinite(columnStats.numNulls) || columnStats.numNulls < 0) {
                 return TargetTabletEstimate.UNKNOWN;
             }
             double columnNdv = Math.ceil(columnStats.ndv) + (columnStats.numNulls > 0 ? 1 : 0);
@@ -327,7 +343,7 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         }
 
         if (!targetTable.getPartitionInfo().enableAutomaticPartition()) {
-            partitionNum = Math.min(partitionNum, targetTable.getPartitionInfo().getAllPartitions().size());
+            partitionNum = Math.min(partitionNum, targetTable.getPartitions().size());
         }
         double tabletNum = Math.ceil(partitionNum)
                 * targetTable.getDefaultDistributionInfo().getBucketNum();
@@ -335,17 +351,17 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         return new TargetTabletEstimate(EstimateConfidence.ESTIMATED, boundedTabletNum);
     }
 
-    private TargetTabletEstimate getStaticallyDerivedTargetTabletNum(List<List<NamedExpression>> rows) {
+    private TargetTabletEstimate getStaticallyDerivedTargetTabletNum(List<List<NamedExpression>> rows, Plan input) {
         PartitionInfo partitionInfo = targetTable.getPartitionInfo();
         if (!(partitionInfo instanceof ListPartitionInfo) || !hasDirectPartitionExpressions()) {
             return TargetTabletEstimate.UNKNOWN;
         }
-        List<Integer> partitionColumnIndexes = getTargetPartitionColumnIndexes();
+        List<Integer> partitionColumnIndexes = getTargetPartitionColumnIndexes(input);
         if (partitionColumnIndexes.isEmpty()) {
             return TargetTabletEstimate.UNKNOWN;
         }
 
-        Set<List<Literal>> partitionKeys = new HashSet<>();
+        Set<PartitionKey> partitionKeys = new HashSet<>();
         for (List<NamedExpression> row : rows) {
             ImmutableList.Builder<Literal> partitionKey = ImmutableList.builder();
             for (int outputIndex : partitionColumnIndexes) {
@@ -359,55 +375,51 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
                 }
                 partitionKey.add(literal.get());
             }
-            partitionKeys.add(partitionKey.build());
+            partitionKeys.add(toListPartitionKey(partitionInfo, partitionKey.build()));
         }
 
-        // Distinct constant partition keys can share an existing LIST partition. Count matched partitions once and
-        // use the default bucket count only for automatic partitions that do not exist yet.
-        Set<Long> matchedPartitionIds = new HashSet<>();
-        long newPartitionNum = 0;
-        for (List<Literal> partitionKey : partitionKeys) {
-            Optional<Long> partitionId = findListPartition(partitionInfo, partitionKey);
-            if (partitionId.isPresent()) {
-                matchedPartitionIds.add(partitionId.get());
-            } else if (partitionInfo.enableAutomaticPartition()) {
-                newPartitionNum++;
-            } else {
-                return TargetTabletEstimate.UNKNOWN;
-            }
-        }
-
-        long tabletNum = matchedPartitionIds.stream()
-                .mapToLong(partitionId -> targetTable.getPartition(partitionId)
-                        .getDistributionInfo().getBucketNum())
-                .sum();
-        tabletNum += newPartitionNum * targetTable.getDefaultDistributionInfo().getBucketNum();
-        return new TargetTabletEstimate(EstimateConfidence.STATICALLY_DERIVED, tabletNum);
-    }
-
-    private Optional<Long> findListPartition(PartitionInfo partitionInfo, List<Literal> literals) {
-        ImmutableList.Builder<PartitionValue> values = ImmutableList.builder();
-        for (Literal literal : literals) {
-            values.add(new PartitionValue(literal.toLegacyLiteral().getStringValue(), literal.isNullLiteral()));
-        }
-
-        PartitionKey partitionKey;
-        try {
-            partitionKey = PartitionKey.createListPartitionKey(values.build(), partitionInfo.getPartitionColumns());
-        } catch (org.apache.doris.common.AnalysisException e) {
-            throw new AnalysisException(e.getMessage(), e);
-        }
-
+        // Scan normal LIST metadata once, rather than once per VALUES row. Different keys can share a partition;
+        // remove all matched keys but count its actual buckets only once. Temporary partitions are only writable
+        // through an explicit clause, already handled by the exact path.
+        long tabletNum = 0;
         Long defaultPartitionId = null;
         for (Entry<Long, PartitionItem> entry : partitionInfo.getPartitionItemEntryList(false, false)) {
             ListPartitionItem item = (ListPartitionItem) entry.getValue();
             if (item.isDefaultPartition()) {
                 defaultPartitionId = entry.getKey();
-            } else if (item.getItems().contains(partitionKey)) {
-                return Optional.of(entry.getKey());
+                continue;
+            }
+            boolean matched = false;
+            for (PartitionKey key : item.getItems()) {
+                matched |= partitionKeys.remove(key);
+            }
+            if (matched) {
+                tabletNum += targetTable.getPartition(entry.getKey()).getDistributionInfo().getBucketNum();
             }
         }
-        return Optional.ofNullable(defaultPartitionId);
+        if (!partitionKeys.isEmpty()) {
+            if (defaultPartitionId != null) {
+                tabletNum += targetTable.getPartition(defaultPartitionId).getDistributionInfo().getBucketNum();
+            } else if (partitionInfo.enableAutomaticPartition()) {
+                tabletNum += (long) partitionKeys.size() * targetTable.getDefaultDistributionInfo().getBucketNum();
+            } else {
+                return TargetTabletEstimate.UNKNOWN;
+            }
+        }
+        return new TargetTabletEstimate(EstimateConfidence.STATICALLY_DERIVED, tabletNum);
+    }
+
+    private PartitionKey toListPartitionKey(PartitionInfo partitionInfo, List<Literal> literals) {
+        ImmutableList.Builder<PartitionValue> values = ImmutableList.builder();
+        for (Literal literal : literals) {
+            values.add(new PartitionValue(literal.toLegacyLiteral().getStringValue(), literal.isNullLiteral()));
+        }
+
+        try {
+            return PartitionKey.createListPartitionKey(values.build(), partitionInfo.getPartitionColumns());
+        } catch (org.apache.doris.common.AnalysisException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
     }
 
     private boolean hasDirectPartitionExpressions() {
@@ -417,19 +429,25 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         }
         for (int i = 0; i < partitionExprList.size(); i++) {
             Expression partitionExpr = partitionExprList.get(i);
-            if (!(partitionExpr instanceof Slot)
-                    || !((Slot) partitionExpr).getName().equalsIgnoreCase(partitionColumns.get(i).getName())) {
+            int targetIndex = findTargetColumnIndex(partitionColumns.get(i));
+            if (targetIndex < 0 || !partitionExpr.equals(targetTableSlots.get(targetIndex))) {
                 return false;
             }
         }
         return true;
     }
 
-    private List<Integer> getTargetPartitionColumnIndexes() {
+    private List<Integer> getTargetPartitionColumnIndexes(Plan input) {
         ImmutableList.Builder<Integer> indexes = ImmutableList.builder();
         for (Column partitionColumn : targetTable.getPartitionInfo().getPartitionColumns()) {
-            int outputIndex = findTargetColumnIndex(partitionColumn);
-            if (outputIndex < 0 || outputIndex >= child().getOutput().size()) {
+            int targetIndex = findTargetColumnIndex(partitionColumn);
+            if (targetIndex < 0) {
+                return ImmutableList.of();
+            }
+            // BindSink aligns targetTableSlots with sink outputExprs, not with the child's output order. Projects
+            // may reorder or deduplicate child slots, so follow the sink output ExprId to the corresponding input.
+            int outputIndex = input.getOutput().indexOf(outputExprs.get(targetIndex).toSlot());
+            if (outputIndex < 0) {
                 return ImmutableList.of();
             }
             indexes.add(outputIndex);

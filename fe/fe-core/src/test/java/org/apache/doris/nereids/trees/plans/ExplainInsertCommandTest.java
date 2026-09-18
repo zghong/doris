@@ -23,13 +23,19 @@ import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
+import org.apache.doris.nereids.memo.Group;
+import org.apache.doris.nereids.memo.GroupExpression;
+import org.apache.doris.nereids.memo.GroupId;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.properties.RequestPropertyDeriver;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapTableSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.util.MemoTestUtils;
@@ -40,11 +46,12 @@ import org.apache.doris.statistics.model.ColumnStatisticBuilder;
 import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-import java.util.HashMap;
-import java.util.Map;
+import java.util.List;
 
 public class ExplainInsertCommandTest extends TestWithFeService {
     private final NereidsParser parser = new NereidsParser();
@@ -154,6 +161,20 @@ public class ExplainInsertCommandTest extends TestWithFeService {
         executeSql("alter table partition_target add partition p4 values in ('2026-08-04') "
                 + "distributed by hash(k1) buckets 16");
 
+        createTable("create table list_metadata_target (k1 int, p int default '1') duplicate key(k1) "
+                + "partition by list(p) (partition pgroup values in (1, 2), partition pn values in (NULL), "
+                + "partition pd) distributed by hash(k1) buckets 32 "
+                + "properties(\"replication_num\"=\"1\")");
+        executeSql("alter table list_metadata_target add partition p64 values in (64) "
+                + "distributed by hash(k1) buckets 64");
+        executeSql("alter table list_metadata_target add temporary partition tp64 values in (9) "
+                + "distributed by hash(k1) buckets 64");
+        executeSql("alter table list_metadata_target modify distribution distributed by hash(k1) buckets 128");
+
+        createTable("create table auto_range_target (k1 int, dt datetime not null) duplicate key(k1) "
+                + "auto partition by range(date_trunc(dt, 'day')) () distributed by hash(k1) buckets 64 "
+                + "properties(\"replication_num\"=\"1\")");
+
         createTable("create table agg_have_dup_base(\n"
                 + "    k1 int null,\n"
                 + "    k2 int not null,\n"
@@ -231,28 +252,115 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 getOlapTableSink("explain insert into partition_target "
                         + "select 1, '2026-08-01'").getRequirePhysicalProperties());
 
-        // Unknown source statistics do not force the optional DUP shuffle. Reliable NDV statistics can estimate two
-        // target partitions and reach the 64-tablet threshold.
-        PhysicalOlapTableSink<?> unknownStatsSink = getOlapTableSink(
-                "explain insert into partition_target select * from partition_source");
-        Assertions.assertSame(PhysicalProperties.ANY, unknownStatsSink.getRequirePhysicalProperties());
-
-        Map<Expression, ColumnStatistic> columnStatistics = new HashMap<>();
-        columnStatistics.put(unknownStatsSink.child().getOutput().get(1),
-                new ColumnStatisticBuilder(100)
-                        .setNdv(2)
-                        .setAvgSizeByte(4)
-                        .setNumNulls(0)
-                        .setDataSize(400)
-                        .setMinValue(1)
-                        .setMaxValue(2)
-                        .build());
-        ((AbstractPlan) unknownStatsSink.child()).setStatistics(new Statistics(100, columnStatistics));
-        Assertions.assertSame(PhysicalProperties.TABLET_ID_SHUFFLE,
-                unknownStatsSink.getRequirePhysicalProperties());
+        // Unknown source statistics do not force the optional DUP shuffle. Statistics-driven requests are tested
+        // in the memo below, not by changing statistics after optimization (which may already fold empty scans).
+        Assertions.assertSame(PhysicalProperties.ANY, getOlapTableSink(
+                "explain insert into partition_target select * from partition_source").getRequirePhysicalProperties());
         Assertions.assertSame(PhysicalProperties.ANY,
                 getOlapTableSink("explain insert into partition_target partition(p1, p4) "
                         + "select 1, '2026-08-01'").getRequirePhysicalProperties());
+    }
+
+    @Test
+    public void testDuplicateKeyShuffleInOptimizedPlan() throws Exception {
+        // Inspect the chosen exchange, not a second property request after optimization. In the memo the sink
+        // child is a GroupPlan, and using only physical constant relations would miss actual LIST bucket counts.
+        assertTabletShuffle(false, "insert into auto_partition_target values (1, '2026-08-01'), (2, '2026-08-04')");
+        assertTabletShuffle(true, "insert into auto_partition_target values (1, '2026-08-01'), (2, '2026-08-02')");
+        assertTabletShuffle(false, "insert into auto_partition_target values (1, '2026-09-01'), (2, '2026-09-01')");
+        assertTabletShuffle(true, "insert into auto_partition_target values (1, '2026-09-01'), (2, '2026-09-02')");
+        assertTabletShuffle(false, "insert into partition_target partition(p1, p1) values (1, '2026-08-01')");
+        assertTabletShuffle(false, "insert into partition_target select * from partition_source");
+        assertTabletShuffle(false, "insert into partition_target select * from partition_source where false");
+        assertTabletShuffle(false, "insert into non_partition_target_63 select 1, 1");
+        assertTabletShuffle(true, "insert into non_partition_target_64 select 1, 1");
+        assertTabletShuffle(true, "insert into t2 select 1, 2, 3, 4");
+    }
+
+    @Test
+    public void testDuplicateKeyComplexPartitionExpressionIsUnknown() throws Exception {
+        // Raw timestamp NDV is not day-partition NDV. Do not attempt LIST matching or statistics on a function.
+        assertTabletShuffle(false, "insert into auto_range_target values (1, '2026-08-01 01:00:00')");
+        assertTabletShuffle(false, "insert into auto_range_target values "
+                + "(1, '2026-08-01 01:00:00'), (2, '2026-08-01 02:00:00')");
+    }
+
+    @Test
+    public void testDuplicateKeyListMetadataAndSlotMapping() throws Exception {
+        // The default was changed to 128 but old partitions retain their own bucket counts. Distinct values in
+        // pgroup/default must not count those partitions twice, and temporary partitions must not match implicitly.
+        assertTabletShuffle(false, "insert into list_metadata_target values (1, 1), (2, 2), (3, 1)");
+        assertTabletShuffle(false, "insert into list_metadata_target values (1, 8), (2, 9)");
+        assertTabletShuffle(false, "insert into list_metadata_target values (1, NULL)");
+        assertTabletShuffle(true, "insert into list_metadata_target values (1, NULL), (2, 1)");
+        assertTabletShuffle(true, "insert into list_metadata_target values (1, 64)");
+        assertTabletShuffle(true, "insert into list_metadata_target temporary partition(tp64) values (1, 9)");
+        assertTabletShuffle(false, "insert into list_metadata_target partition(pgroup) values (1, 1)");
+        assertTabletShuffle(false, "insert into list_metadata_target(p, k1) values (2, 1), (1, 2)");
+        assertTabletShuffle(false, "insert into list_metadata_target(k1) values (1), (2)");
+        assertTabletShuffle(false, "insert into list_metadata_target select 1 + 1, cast('1' as int)");
+        assertTabletShuffle(false, "insert into list_metadata_target select k1, k1 from partition_source");
+    }
+
+    @Test
+    public void testDuplicateKeyStatisticsAtPropertyDerivation() throws Exception {
+        PhysicalOlapTableSink<?> sink = getOlapTableSink(
+                "explain insert into partition_target select * from partition_source");
+        // Deliberately reorder child output. Sink output ExprIds, rather than target column ordinals, identify dt.
+        LogicalProject<?> input = new LogicalProject<>(ImmutableList.of(
+                sink.child().getOutput().get(1), sink.child().getOutput().get(0)), sink.child());
+        Group group = new Group(GroupId.createGenerator().getNextId(), new GroupExpression(input),
+                input.getLogicalProperties());
+        PhysicalOlapTableSink<?> memoSink = (PhysicalOlapTableSink<?>) sink.withChildren(
+                ImmutableList.of(new GroupPlan(group)));
+        GroupExpression sinkExpression = new GroupExpression(memoSink, ImmutableList.of(group));
+        new Group(GroupId.createGenerator().getNextId(), sinkExpression, memoSink.getLogicalProperties());
+        Expression partitionSlot = input.getOutput().get(0);
+
+        for (double rowCount : new double[] {0, 1, -1, Double.NaN, Double.POSITIVE_INFINITY}) {
+            // True singleton and an unknown count clamped to one are intentionally indistinguishable here.
+            group.setStatistics(new Statistics(rowCount, ImmutableMap.of(partitionSlot,
+                    new ColumnStatisticBuilder(100).setNdv(2).setNumNulls(0).build())));
+            assertMemoSinkProperty(PhysicalProperties.ANY, sinkExpression);
+        }
+        for (double ndv : new double[] {-1, Double.NaN, Double.POSITIVE_INFINITY}) {
+            group.setStatistics(new Statistics(100, ImmutableMap.of(partitionSlot,
+                    new ColumnStatisticBuilder(100).setNdv(ndv).setNumNulls(0).build())));
+            assertMemoSinkProperty(PhysicalProperties.ANY, sinkExpression);
+        }
+        for (double nulls : new double[] {-1, Double.NaN, Double.POSITIVE_INFINITY}) {
+            group.setStatistics(new Statistics(100, ImmutableMap.of(partitionSlot,
+                    new ColumnStatisticBuilder(100).setNdv(2).setNumNulls(nulls).build())));
+            assertMemoSinkProperty(PhysicalProperties.ANY, sinkExpression);
+        }
+        group.setStatistics(null);
+        assertMemoSinkProperty(PhysicalProperties.ANY, sinkExpression);
+        group.setStatistics(new Statistics(100, ImmutableMap.of(partitionSlot, ColumnStatistic.UNKNOWN)));
+        assertMemoSinkProperty(PhysicalProperties.ANY, sinkExpression);
+        group.setStatistics(new Statistics(100, ImmutableMap.of()));
+        assertMemoSinkProperty(PhysicalProperties.ANY, sinkExpression);
+        group.setStatistics(new Statistics(100, ImmutableMap.of(partitionSlot,
+                new ColumnStatisticBuilder(100).setNdv(1).setNumNulls(0).build())));
+        assertMemoSinkProperty(PhysicalProperties.ANY, sinkExpression);
+        group.setStatistics(new Statistics(100, ImmutableMap.of(partitionSlot,
+                new ColumnStatisticBuilder(100).setNdv(1).setNumNulls(1).build())));
+        assertMemoSinkProperty(PhysicalProperties.TABLET_ID_SHUFFLE, sinkExpression);
+        group.setStatistics(new Statistics(100, ImmutableMap.of(partitionSlot,
+                new ColumnStatisticBuilder(100).setNdv(2).setNumNulls(0).build())));
+        assertMemoSinkProperty(PhysicalProperties.TABLET_ID_SHUFFLE, sinkExpression);
+    }
+
+    private void assertMemoSinkProperty(PhysicalProperties expected, GroupExpression sinkExpression) {
+        List<List<PhysicalProperties>> properties = new RequestPropertyDeriver(connectContext, PhysicalProperties.ANY)
+                .getRequestChildrenPropertyList(sinkExpression);
+        Assertions.assertEquals(ImmutableList.of(ImmutableList.of(expected)), properties);
+    }
+
+    private void assertTabletShuffle(boolean expected, String sql) throws Exception {
+        PhysicalOlapTableSink<?> sink = getOlapTableSink("explain " + sql);
+        Assertions.assertEquals(expected, sink.anyMatch(plan -> plan instanceof PhysicalDistribute
+                && ((PhysicalDistribute<?>) plan).getDistributionSpec().equals(
+                        PhysicalProperties.TABLET_ID_SHUFFLE.getDistributionSpec())), sink.treeString());
     }
 
     @Test
