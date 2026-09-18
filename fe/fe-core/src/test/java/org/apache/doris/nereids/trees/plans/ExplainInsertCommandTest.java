@@ -64,6 +64,21 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 + "properties(\n"
                 + "    \"replication_num\"=\"1\"\n"
                 + ")");
+        createTable("create table non_partition_target_63 (\n"
+                + "    k1 int,\n"
+                + "    v1 int\n"
+                + ")\n"
+                + "duplicate key(k1)\n"
+                + "distributed by hash(k1) buckets 63\n"
+                + "properties(\"replication_num\"=\"1\")");
+        createTable("create table non_partition_target_64 (\n"
+                + "    k1 int,\n"
+                + "    v1 int\n"
+                + ")\n"
+                + "duplicate key(k1)\n"
+                + "distributed by hash(k1) buckets 64\n"
+                + "properties(\"replication_num\"=\"1\")");
+
         createTable("create table t2 (\n"
                 + "    k1 int,\n"
                 + "    k2 int,\n"
@@ -185,6 +200,14 @@ public class ExplainInsertCommandTest extends TestWithFeService {
 
     @Test
     public void testDuplicateKeyShuffleUsesTargetPartitions() throws Exception {
+        // Unpartitioned tables have one exact target partition, so preserve the 64-tablet threshold boundary.
+        Assertions.assertSame(PhysicalProperties.ANY,
+                getOlapTableSink("explain insert into non_partition_target_63 select 1, 1")
+                        .getRequirePhysicalProperties());
+        Assertions.assertSame(PhysicalProperties.TABLET_ID_SHUFFLE,
+                getOlapTableSink("explain insert into non_partition_target_64 select 1, 1")
+                        .getRequirePhysicalProperties());
+
         // Statically derivable single-row and VALUES inputs use only the partitions reached by their constants.
         Assertions.assertSame(PhysicalProperties.ANY,
                 getOlapTableSink("explain insert into auto_partition_target "

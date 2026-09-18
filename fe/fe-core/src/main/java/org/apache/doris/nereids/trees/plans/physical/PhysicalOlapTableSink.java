@@ -285,6 +285,15 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
             return new TargetTabletEstimate(EstimateConfidence.EXACT, tabletNum);
         }
 
+        // An unpartitioned table always writes to its single physical partition, so its actual bucket count is exact.
+        if (!targetTable.isPartitionedTable()) {
+            Preconditions.checkState(targetTable.getPartitions().size() == 1,
+                    "Unpartitioned table should contain exactly one partition");
+            long tabletNum = targetTable.getPartitions().iterator().next()
+                    .getDistributionInfo().getBucketNum();
+            return new TargetTabletEstimate(EstimateConfidence.EXACT, tabletNum);
+        }
+
         // Constant single-row and VALUES inputs can be resolved without relying on table statistics.
         Plan input = child();
         if (input instanceof PhysicalOneRowRelation) {
