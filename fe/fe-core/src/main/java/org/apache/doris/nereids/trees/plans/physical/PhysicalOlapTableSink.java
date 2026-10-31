@@ -26,6 +26,7 @@ import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.ListPartitionInfo;
 import org.apache.doris.catalog.ListPartitionItem;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionKey;
@@ -277,27 +278,9 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
 
     /** Estimate target tablets in descending confidence order. */
     private TargetTabletEstimate estimateTargetTabletNum() {
-        // An explicit PARTITION clause is exact, and each partition may have a different bucket count after
-        // MODIFY DISTRIBUTION.
-        if (!partitionIds.isEmpty()) {
-            long tabletNum = partitionIds.stream().distinct()
-                    .mapToLong(partitionId -> targetTable.getPartition(partitionId)
-                            .getDistributionInfo().getBucketNum())
-                    .sum();
-            return new TargetTabletEstimate(EstimateConfidence.EXACT, tabletNum);
-        }
-
-        // An unpartitioned table always writes to its single physical partition, so its actual bucket count is exact.
-        if (!targetTable.isPartitionedTable()) {
-            Preconditions.checkState(targetTable.getPartitions().size() == 1,
-                    "Unpartitioned table should contain exactly one partition");
-            long tabletNum = targetTable.getPartitions().iterator().next()
-                    .getDistributionInfo().getBucketNum();
-            return new TargetTabletEstimate(EstimateConfidence.EXACT, tabletNum);
-        }
-
-        // During property derivation the child is a GroupPlan, not the selected physical plan. Read constant
-        // relations from that memo group as well; otherwise the actual LIST buckets would only be used after costing.
+        // An empty input writes nothing, so the partitions named by the statement cannot justify a shuffle.
+        // Resolve the input before the exact paths, which would otherwise count partitions of a query that
+        // produces no rows at all.
         Plan input = child();
         while (input instanceof PhysicalDistribute) {
             input = input.child(0);
@@ -308,6 +291,35 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         if (input instanceof EmptyRelation) {
             return new TargetTabletEstimate(EstimateConfidence.STATICALLY_DERIVED, 0);
         }
+
+        // An explicit PARTITION clause is exact, and each partition may have a different bucket count after
+        // MODIFY DISTRIBUTION.
+        if (!partitionIds.isEmpty()) {
+            long tabletNum = 0;
+            for (long partitionId : new HashSet<>(partitionIds)) {
+                Partition partition = targetTable.getPartition(partitionId);
+                if (partition == null) {
+                    // A partition dropped between binding and optimization must not fail CBO derivation.
+                    return TargetTabletEstimate.UNKNOWN;
+                }
+                tabletNum += partition.getDistributionInfo().getBucketNum();
+            }
+            return new TargetTabletEstimate(EstimateConfidence.EXACT, tabletNum);
+        }
+
+        // An unpartitioned table always writes to its single physical partition, so its actual bucket count is
+        // exact. A broken invariant degrades to an unknown estimate instead of failing CBO derivation.
+        if (!targetTable.isPartitionedTable()) {
+            if (targetTable.getPartitions().size() != 1) {
+                return TargetTabletEstimate.UNKNOWN;
+            }
+            long tabletNum = targetTable.getPartitions().iterator().next()
+                    .getDistributionInfo().getBucketNum();
+            return new TargetTabletEstimate(EstimateConfidence.EXACT, tabletNum);
+        }
+
+        // During property derivation the child is a GroupPlan, not the selected physical plan. Read constant
+        // relations from that memo group as well; otherwise the actual LIST buckets would only be used after costing.
         TargetTabletEstimate staticEstimate = TargetTabletEstimate.UNKNOWN;
         if (input instanceof OneRowRelation) {
             staticEstimate = getStaticallyDerivedTargetTabletNum(
@@ -362,17 +374,23 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         }
 
         Set<PartitionKey> partitionKeys = new HashSet<>();
-        for (List<NamedExpression> row : rows) {
-            ImmutableList.Builder<Literal> partitionKey = ImmutableList.builder();
-            for (int outputIndex : partitionColumnIndexes) {
-                Optional<Literal> literal =
-                        ExpressionUtils.checkConstantExpr(row.get(outputIndex), Optional.empty());
-                if (!literal.isPresent()) {
-                    return TargetTabletEstimate.UNKNOWN;
+        try {
+            for (List<NamedExpression> row : rows) {
+                ImmutableList.Builder<Literal> partitionKey = ImmutableList.builder();
+                for (int outputIndex : partitionColumnIndexes) {
+                    Optional<Literal> literal =
+                            ExpressionUtils.checkConstantExpr(row.get(outputIndex), Optional.empty());
+                    if (!literal.isPresent()) {
+                        return TargetTabletEstimate.UNKNOWN;
+                    }
+                    partitionKey.add(literal.get());
                 }
-                partitionKey.add(literal.get());
+                partitionKeys.add(toListPartitionKey(partitionInfo, partitionKey.build()));
             }
-            partitionKeys.add(toListPartitionKey(partitionInfo, partitionKey.build()));
+        } catch (org.apache.doris.common.AnalysisException e) {
+            // A constant that cannot be converted to the partition column type is rejected when the row is
+            // written, so it must not become a planning failure here.
+            return TargetTabletEstimate.UNKNOWN;
         }
 
         // Scan normal LIST metadata once, rather than once per VALUES row. Different keys can share a partition;
@@ -406,17 +424,13 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         return new TargetTabletEstimate(EstimateConfidence.STATICALLY_DERIVED, tabletNum);
     }
 
-    private PartitionKey toListPartitionKey(PartitionInfo partitionInfo, List<Literal> literals) {
+    private PartitionKey toListPartitionKey(PartitionInfo partitionInfo, List<Literal> literals)
+            throws org.apache.doris.common.AnalysisException {
         ImmutableList.Builder<PartitionValue> values = ImmutableList.builder();
         for (Literal literal : literals) {
             values.add(new PartitionValue(literal.toLegacyLiteral().getStringValue(), literal.isNullLiteral()));
         }
-
-        try {
-            return PartitionKey.createListPartitionKey(values.build(), partitionInfo.getPartitionColumns());
-        } catch (org.apache.doris.common.AnalysisException e) {
-            throw new AnalysisException(e.getMessage(), e);
-        }
+        return PartitionKey.createListPartitionKey(values.build(), partitionInfo.getPartitionColumns());
     }
 
     private boolean hasDirectPartitionExpressions() {
