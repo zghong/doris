@@ -31,6 +31,8 @@ import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.RandomDistributionInfo;
+import org.apache.doris.catalog.RangePartitionInfo;
+import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.common.Config;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.memo.GroupExpression;
@@ -39,6 +41,7 @@ import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.GroupPlan;
@@ -58,6 +61,9 @@ import org.apache.doris.thrift.TPartialUpdateNewRowPolicy;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Range;
 
 import java.util.HashSet;
 import java.util.List;
@@ -319,7 +325,8 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         }
 
         // During property derivation the child is a GroupPlan, not the selected physical plan. Read constant
-        // relations from that memo group as well; otherwise the actual LIST buckets would only be used after costing.
+        // relations from that memo group as well; otherwise the actual partition buckets would only be used after
+        // costing.
         TargetTabletEstimate staticEstimate = TargetTabletEstimate.UNKNOWN;
         if (input instanceof OneRowRelation) {
             staticEstimate = getStaticallyDerivedTargetTabletNum(
@@ -339,13 +346,14 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
             return TargetTabletEstimate.UNKNOWN;
         }
 
-        List<Integer> partitionColumnIndexes = getTargetPartitionColumnIndexes(child());
-        if (partitionColumnIndexes.isEmpty() || !hasDirectPartitionExpressions()) {
+        List<PartitionValueSource> directSources = resolvePartitionValueSources(child(), false);
+        if (directSources.isEmpty()) {
             return TargetTabletEstimate.UNKNOWN;
         }
         double partitionNum = 1;
-        for (int outputIndex : partitionColumnIndexes) {
-            ColumnStatistic columnStats = inputStats.findColumnStatistics(child().getOutput().get(outputIndex));
+        for (PartitionValueSource directSource : directSources) {
+            ColumnStatistic columnStats = inputStats.findColumnStatistics(
+                    child().getOutput().get(directSource.outputIndex));
             if (columnStats == null || columnStats.isUnKnown() || !Double.isFinite(columnStats.ndv)
                     || columnStats.ndv < 0 || !Double.isFinite(columnStats.numNulls) || columnStats.numNulls < 0) {
                 return TargetTabletEstimate.UNKNOWN;
@@ -363,29 +371,38 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         return new TargetTabletEstimate(EstimateConfidence.ESTIMATED, boundedTabletNum);
     }
 
+    /**
+     * Derive the target tablets from constant partition values. A LIST partition matches the exact key, a RANGE
+     * partition matches the range that contains the key, and a partition expression such as
+     * {@code date_trunc(dt, 'day')} is folded on the constant value first, so the derived key is the value the BE
+     * computes when it creates the partition.
+     */
     private TargetTabletEstimate getStaticallyDerivedTargetTabletNum(List<List<NamedExpression>> rows, Plan input) {
         PartitionInfo partitionInfo = targetTable.getPartitionInfo();
-        if (!(partitionInfo instanceof ListPartitionInfo) || !hasDirectPartitionExpressions()) {
+        if (!(partitionInfo instanceof ListPartitionInfo) && !(partitionInfo instanceof RangePartitionInfo)) {
             return TargetTabletEstimate.UNKNOWN;
         }
-        List<Integer> partitionColumnIndexes = getTargetPartitionColumnIndexes(input);
-        if (partitionColumnIndexes.isEmpty()) {
+        List<PartitionValueSource> valueSources = resolvePartitionValueSources(input, true);
+        if (valueSources.isEmpty()) {
             return TargetTabletEstimate.UNKNOWN;
         }
 
         Set<PartitionKey> partitionKeys = new HashSet<>();
         try {
             for (List<NamedExpression> row : rows) {
-                ImmutableList.Builder<Literal> partitionKey = ImmutableList.builder();
-                for (int outputIndex : partitionColumnIndexes) {
-                    Optional<Literal> literal =
-                            ExpressionUtils.checkConstantExpr(row.get(outputIndex), Optional.empty());
-                    if (!literal.isPresent()) {
+                ImmutableList.Builder<Literal> values = ImmutableList.builder();
+                for (PartitionValueSource valueSource : valueSources) {
+                    Optional<Literal> value = valueSource.evaluate(row);
+                    if (!value.isPresent()) {
                         return TargetTabletEstimate.UNKNOWN;
                     }
-                    partitionKey.add(literal.get());
+                    // FE range matching does not model NULL, while the BE routes it to the first partition.
+                    if (partitionInfo instanceof RangePartitionInfo && value.get().isNullLiteral()) {
+                        return TargetTabletEstimate.UNKNOWN;
+                    }
+                    values.add(value.get());
                 }
-                partitionKeys.add(toListPartitionKey(partitionInfo, partitionKey.build()));
+                partitionKeys.add(toPartitionKey(partitionInfo, values.build()));
             }
         } catch (org.apache.doris.common.AnalysisException e) {
             // A constant that cannot be converted to the partition column type is rejected when the row is
@@ -393,6 +410,12 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
             return TargetTabletEstimate.UNKNOWN;
         }
 
+        return partitionInfo instanceof ListPartitionInfo
+                ? matchListPartitions((ListPartitionInfo) partitionInfo, partitionKeys)
+                : matchRangePartitions((RangePartitionInfo) partitionInfo, partitionKeys);
+    }
+
+    private TargetTabletEstimate matchListPartitions(ListPartitionInfo partitionInfo, Set<PartitionKey> partitionKeys) {
         // Scan normal LIST metadata once, rather than once per VALUES row. Different keys can share a partition;
         // remove all matched keys but count its actual buckets only once. Temporary partitions are only writable
         // through an explicit clause, already handled by the exact path.
@@ -424,46 +447,101 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
         return new TargetTabletEstimate(EstimateConfidence.STATICALLY_DERIVED, tabletNum);
     }
 
-    private PartitionKey toListPartitionKey(PartitionInfo partitionInfo, List<Literal> literals)
-            throws org.apache.doris.common.AnalysisException {
-        ImmutableList.Builder<PartitionValue> values = ImmutableList.builder();
-        for (Literal literal : literals) {
-            values.add(new PartitionValue(literal.toLegacyLiteral().getStringValue(), literal.isNullLiteral()));
-        }
-        return PartitionKey.createListPartitionKey(values.build(), partitionInfo.getPartitionColumns());
-    }
-
-    private boolean hasDirectPartitionExpressions() {
-        List<Column> partitionColumns = targetTable.getPartitionInfo().getPartitionColumns();
-        if (partitionExprList.size() != partitionColumns.size()) {
-            return false;
-        }
-        for (int i = 0; i < partitionExprList.size(); i++) {
-            Expression partitionExpr = partitionExprList.get(i);
-            int targetIndex = findTargetColumnIndex(partitionColumns.get(i));
-            if (targetIndex < 0 || !partitionExpr.equals(targetTableSlots.get(targetIndex))) {
-                return false;
+    private TargetTabletEstimate matchRangePartitions(RangePartitionInfo partitionInfo,
+            Set<PartitionKey> partitionKeys) {
+        // Ranges are non-overlapping, so sort them once by lower bound and binary search each key instead of
+        // scanning every partition for every row.
+        List<Entry<Long, PartitionItem>> sortedEntries = partitionInfo.getPartitionItemEntryList(false, true);
+        long tabletNum = 0;
+        Set<Long> matchedPartitionIds = new HashSet<>();
+        Set<PartitionKey> unmatchedKeys = new HashSet<>();
+        for (PartitionKey partitionKey : partitionKeys) {
+            Long partitionId = findRangePartition(sortedEntries, partitionKey);
+            if (partitionId == null) {
+                unmatchedKeys.add(partitionKey);
+            } else if (matchedPartitionIds.add(partitionId)) {
+                tabletNum += targetTable.getPartition(partitionId).getDistributionInfo().getBucketNum();
             }
         }
-        return true;
+        if (!unmatchedKeys.isEmpty()) {
+            if (!partitionInfo.enableAutomaticPartition()) {
+                // Without automatic partition creation an unmatched key is rejected when the row is written.
+                return TargetTabletEstimate.UNKNOWN;
+            }
+            // These partitions do not exist yet, so they will be created with the current default bucket count.
+            tabletNum += (long) unmatchedKeys.size() * targetTable.getDefaultDistributionInfo().getBucketNum();
+        }
+        return new TargetTabletEstimate(EstimateConfidence.STATICALLY_DERIVED, tabletNum);
     }
 
-    private List<Integer> getTargetPartitionColumnIndexes(Plan input) {
-        ImmutableList.Builder<Integer> indexes = ImmutableList.builder();
-        for (Column partitionColumn : targetTable.getPartitionInfo().getPartitionColumns()) {
-            int targetIndex = findTargetColumnIndex(partitionColumn);
+    /** Find the partition whose range contains the key in the sorted, non-overlapping range list. */
+    private Long findRangePartition(List<Entry<Long, PartitionItem>> sortedEntries, PartitionKey partitionKey) {
+        int low = 0;
+        int high = sortedEntries.size() - 1;
+        while (low <= high) {
+            int mid = (low + high) >>> 1;
+            Entry<Long, PartitionItem> entry = sortedEntries.get(mid);
+            Range<PartitionKey> range = ((RangePartitionItem) entry.getValue()).getItems();
+            if (partitionKey.compareTo(range.lowerEndpoint()) < 0) {
+                high = mid - 1;
+            } else if (partitionKey.compareTo(range.upperEndpoint()) >= 0) {
+                low = mid + 1;
+            } else {
+                // The narrowed range is the only candidate; a key in a gap between ranges matches nothing.
+                return range.contains(partitionKey) ? entry.getKey() : null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Resolve how each partition column's value in a constant row maps to its partition key value. Returns an
+     * empty list when that mapping cannot be derived, which keeps the caller on the statistical or unknown path.
+     * A non-direct partition expression is only accepted when {@code allowFunction} is set: the NDV of a raw
+     * column is not the NDV of a partition expression such as {@code date_trunc(dt, 'day')}.
+     */
+    private List<PartitionValueSource> resolvePartitionValueSources(Plan input, boolean allowFunction) {
+        List<Column> partitionColumns = targetTable.getPartitionInfo().getPartitionColumns();
+        if (partitionExprList.size() != partitionColumns.size()) {
+            return ImmutableList.of();
+        }
+        boolean functionAllowed = allowFunction && targetTable.getPartitionInfo() instanceof RangePartitionInfo;
+        ImmutableList.Builder<PartitionValueSource> sources = ImmutableList.builder();
+        for (int i = 0; i < partitionColumns.size(); i++) {
+            int targetIndex = findTargetColumnIndex(partitionColumns.get(i));
             if (targetIndex < 0) {
                 return ImmutableList.of();
             }
+            Slot targetSlot = targetTableSlots.get(targetIndex);
             // BindSink aligns targetTableSlots with sink outputExprs, not with the child's output order. Projects
             // may reorder or deduplicate child slots, so follow the sink output ExprId to the corresponding input.
             int outputIndex = input.getOutput().indexOf(outputExprs.get(targetIndex).toSlot());
             if (outputIndex < 0) {
                 return ImmutableList.of();
             }
-            indexes.add(outputIndex);
+            Expression partitionExpr = partitionExprList.get(i);
+            if (partitionExpr.equals(targetSlot)) {
+                sources.add(new PartitionValueSource(outputIndex, null, targetSlot));
+            } else if (functionAllowed && partitionExpr instanceof BoundFunction
+                    && partitionExpr.getInputSlots().equals(ImmutableSet.of(targetSlot))) {
+                sources.add(new PartitionValueSource(outputIndex, partitionExpr, targetSlot));
+            } else {
+                return ImmutableList.of();
+            }
         }
-        return indexes.build();
+        return sources.build();
+    }
+
+    private PartitionKey toPartitionKey(PartitionInfo partitionInfo, List<Literal> literals)
+            throws org.apache.doris.common.AnalysisException {
+        ImmutableList.Builder<PartitionValue> values = ImmutableList.builder();
+        for (Literal literal : literals) {
+            values.add(new PartitionValue(literal.toLegacyLiteral().getStringValue(), literal.isNullLiteral()));
+        }
+        if (partitionInfo instanceof ListPartitionInfo) {
+            return PartitionKey.createListPartitionKey(values.build(), partitionInfo.getPartitionColumns());
+        }
+        return PartitionKey.createPartitionKey(values.build(), partitionInfo.getPartitionColumns());
     }
 
     private int findTargetColumnIndex(Column targetColumn) {
@@ -473,6 +551,36 @@ public class PhysicalOlapTableSink<CHILD_TYPE extends Plan> extends PhysicalTabl
             }
         }
         return -1;
+    }
+
+    /** How a constant row's value for one partition column becomes that column's partition key value. */
+    private static final class PartitionValueSource {
+        private final int outputIndex;
+        /** The partition expression to fold, or null when the partition column is used directly. */
+        private final Expression partitionExpr;
+        private final Slot targetSlot;
+
+        private PartitionValueSource(int outputIndex, Expression partitionExpr, Slot targetSlot) {
+            this.outputIndex = outputIndex;
+            this.partitionExpr = partitionExpr;
+            this.targetSlot = targetSlot;
+        }
+
+        private Optional<Literal> evaluate(List<NamedExpression> row) {
+            Optional<Literal> literal = ExpressionUtils.checkConstantExpr(row.get(outputIndex), Optional.empty());
+            if (!literal.isPresent()) {
+                return Optional.empty();
+            }
+            if (partitionExpr == null) {
+                return literal;
+            }
+            // The partition expression is a function of the partition column, for example date_trunc(dt, 'day').
+            // Fold it on FE so the derived value matches the range boundary the BE computes when it creates the
+            // partition. A fold that FE cannot do without a rewrite context degrades to an unknown estimate.
+            Expression folded = ExpressionUtils.foldConstantArgument(
+                    ExpressionUtils.replace(partitionExpr, ImmutableMap.of(targetSlot, literal.get())));
+            return folded instanceof Literal ? Optional.of((Literal) folded) : Optional.empty();
+        }
     }
 
     private enum EstimateConfidence {
