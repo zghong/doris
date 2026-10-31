@@ -175,6 +175,18 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 + "auto partition by range(date_trunc(dt, 'day')) () distributed by hash(k1) buckets 64 "
                 + "properties(\"replication_num\"=\"1\")");
 
+        createTable("create table auto_range_target_32 (k1 int, dt datetime not null) duplicate key(k1) "
+                + "auto partition by range(date_trunc(dt, 'day')) () distributed by hash(k1) buckets 32 "
+                + "properties(\"replication_num\"=\"1\")");
+
+        createTable("create table range_target (k1 int, dt date) duplicate key(k1) "
+                + "partition by range(dt) (partition p1 values less than ('2026-08-02'), "
+                + "partition p2 values less than ('2026-08-03'), "
+                + "partition p3 values less than ('2026-08-04')) "
+                + "distributed by hash(k1) buckets 32 properties(\"replication_num\"=\"1\")");
+        executeSql("alter table range_target add partition p4 values less than ('2026-08-05') "
+                + "distributed by hash(k1) buckets 64");
+
         createTable("create table agg_have_dup_base(\n"
                 + "    k1 int null,\n"
                 + "    k2 int not null,\n"
@@ -278,11 +290,43 @@ public class ExplainInsertCommandTest extends TestWithFeService {
     }
 
     @Test
-    public void testDuplicateKeyComplexPartitionExpressionIsUnknown() throws Exception {
-        // Raw timestamp NDV is not day-partition NDV. Do not attempt LIST matching or statistics on a function.
-        assertTabletShuffle(false, "insert into auto_range_target values (1, '2026-08-01 01:00:00')");
-        assertTabletShuffle(false, "insert into auto_range_target values "
+    public void testDuplicateKeyDateTruncRangePartition() throws Exception {
+        // date_trunc(dt, 'day') is folded on the constant value, so values in the same day target one new
+        // partition while values in different days target two. The 32-bucket table separates those cases.
+        assertTabletShuffle(false, "insert into auto_range_target_32 values "
+                + "(1, '2026-08-01 01:00:00'), (2, '2026-08-01 23:59:59')");
+        assertTabletShuffle(true, "insert into auto_range_target_32 values "
+                + "(1, '2026-08-01 01:00:00'), (2, '2026-08-02 00:00:00')");
+        assertTabletShuffle(false, "insert into auto_range_target_32 select 1, '2026-08-01 01:00:00'");
+        // The 64-bucket table reaches the threshold with a single new partition.
+        assertTabletShuffle(true, "insert into auto_range_target values "
                 + "(1, '2026-08-01 01:00:00'), (2, '2026-08-01 02:00:00')");
+        // A non-constant partition value cannot be folded, so the estimate stays unknown.
+        assertTabletShuffle(false, "insert into auto_range_target_32 select k1, dt from partition_source");
+    }
+
+    @Test
+    public void testDuplicateKeyRangePartitionMetadata() throws Exception {
+        // A constant key matches the range that contains it and uses that partition's actual bucket count.
+        assertTabletShuffle(false, "insert into range_target values (1, '2026-08-01')");
+        assertTabletShuffle(true, "insert into range_target values (1, '2026-08-04')");
+        assertTabletShuffle(false, "insert into range_target values (1, '2026-08-01'), (2, '2026-08-01')");
+        assertTabletShuffle(true, "insert into range_target values (1, '2026-08-01'), (2, '2026-08-02')");
+        // A key outside every range is rejected when the row is written, so it must not be estimated.
+        assertTabletShuffle(false, "insert into range_target values (1, '2026-09-01')");
+        // FE range matching does not model NULL, which the BE routes to the first partition.
+        assertTabletShuffle(false, "insert into range_target values (1, NULL)");
+        // A non-constant partition value falls back to statistics, which are unavailable here.
+        assertTabletShuffle(false, "insert into range_target select * from partition_source");
+    }
+
+    @Test
+    public void testDuplicateKeyEmptyInputSkipsExplicitPartitions() throws Exception {
+        // An empty input writes nothing, so an explicit partition clause must not request a shuffle for it.
+        assertTabletShuffle(false, "insert into auto_partition_target partition(p1, p2) "
+                + "select * from partition_source where false");
+        // The same clause does request the shuffle once the input is not empty.
+        assertTabletShuffle(true, "insert into auto_partition_target partition(p1, p2) values (1, '2026-08-01')");
     }
 
     @Test
