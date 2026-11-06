@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.plans;
 
 import org.apache.doris.analysis.ExplainOptions;
+import org.apache.doris.analysis.IntLiteral;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -29,10 +30,19 @@ import org.apache.doris.nereids.memo.GroupId;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.properties.RequestPropertyDeriver;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
+import org.apache.doris.nereids.trees.expressions.InPredicate;
+import org.apache.doris.nereids.trees.expressions.LessThan;
+import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.literal.DateV2Literal;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
@@ -48,6 +58,7 @@ import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -186,6 +197,14 @@ public class ExplainInsertCommandTest extends TestWithFeService {
                 + "distributed by hash(k1) buckets 32 properties(\"replication_num\"=\"1\")");
         executeSql("alter table range_target add partition p4 values less than ('2026-08-05') "
                 + "distributed by hash(k1) buckets 64");
+
+        // An integer range partition target, so min/max statistics can bound the partition range.
+        createTable("create table int_range_target (k1 int, p int) duplicate key(k1) "
+                + "partition by range(p) (partition p1 values less than (10), "
+                + "partition p2 values less than (20), partition p3 values less than (30)) "
+                + "distributed by hash(k1) buckets 32 properties(\"replication_num\"=\"1\")");
+        createTable("create table int_source (k1 int, p int) duplicate key(k1) "
+                + "distributed by hash(k1) buckets 1 properties(\"replication_num\"=\"1\")");
 
         createTable("create table agg_have_dup_base(\n"
                 + "    k1 int null,\n"
@@ -391,6 +410,84 @@ public class ExplainInsertCommandTest extends TestWithFeService {
         assertMemoSinkProperty(PhysicalProperties.TABLET_ID_SHUFFLE, sinkExpression);
         group.setStatistics(new Statistics(100, ImmutableMap.of(partitionSlot,
                 new ColumnStatisticBuilder(100).setNdv(2).setNumNulls(0).build())));
+        assertMemoSinkProperty(PhysicalProperties.TABLET_ID_SHUFFLE, sinkExpression);
+    }
+
+    @Test
+    public void testDuplicateKeyPredicateAtPropertyDerivation() throws Exception {
+        // The empty source is folded away before optimization, so attach the predicate to the memo group directly
+        // and request the property the way the optimizer does.
+        String insertSql = "insert into range_target select k1, dt from partition_source";
+        Slot dt = getOlapTableSink("explain " + insertSql).child().getOutput().get(1);
+        // p1 holds 32 buckets, so a single value stays below the threshold.
+        assertMemoSinkPropertyWithPredicate(PhysicalProperties.ANY, insertSql,
+                new EqualTo(dt, new DateV2Literal(2026, 8, 1)));
+        // p4 holds 64 buckets, so the same shape reaches the threshold.
+        assertMemoSinkPropertyWithPredicate(PhysicalProperties.TABLET_ID_SHUFFLE, insertSql,
+                new EqualTo(dt, new DateV2Literal(2026, 8, 4)));
+        // Distinct values count each matched partition once, using that partition's actual bucket count.
+        assertMemoSinkPropertyWithPredicate(PhysicalProperties.TABLET_ID_SHUFFLE, insertSql,
+                new InPredicate(dt, ImmutableList.of(new DateV2Literal(2026, 8, 1), new DateV2Literal(2026, 8, 2))));
+        assertMemoSinkPropertyWithPredicate(PhysicalProperties.ANY, insertSql,
+                new InPredicate(dt, ImmutableList.of(new DateV2Literal(2026, 8, 1), new DateV2Literal(2026, 8, 1))));
+        // A range predicate counts every partition the range overlaps. A strict bound is widened to the
+        // inclusive value it implies, so dt < '2026-08-02' also reaches the partition that starts there.
+        assertMemoSinkPropertyWithPredicate(PhysicalProperties.TABLET_ID_SHUFFLE, insertSql,
+                new GreaterThanEqual(dt, new DateV2Literal(2026, 8, 4)));
+        assertMemoSinkPropertyWithPredicate(PhysicalProperties.TABLET_ID_SHUFFLE, insertSql,
+                new LessThan(dt, new DateV2Literal(2026, 8, 2)));
+        assertMemoSinkPropertyWithPredicate(PhysicalProperties.ANY, insertSql,
+                new LessThan(dt, new DateV2Literal(2026, 8, 1)));
+        // A value outside every range is rejected when the row is written, so it must not be estimated.
+        assertMemoSinkPropertyWithPredicate(PhysicalProperties.ANY, insertSql,
+                new EqualTo(dt, new DateV2Literal(2026, 9, 1)));
+        // A predicate on another column does not bound the partition column.
+        assertMemoSinkPropertyWithPredicate(PhysicalProperties.ANY, insertSql,
+                new EqualTo(getOlapTableSink("explain " + insertSql).child().getOutput().get(0),
+                        new IntegerLiteral(1)));
+    }
+
+    private void assertMemoSinkPropertyWithPredicate(PhysicalProperties expected, String insertSql,
+            Expression predicate) throws Exception {
+        PhysicalOlapTableSink<?> sink = getOlapTableSink("explain " + insertSql);
+        LogicalFilter<?> input = new LogicalFilter<>(ImmutableSet.of(predicate), sink.child());
+        Group group = new Group(GroupId.createGenerator().getNextId(), new GroupExpression(input),
+                input.getLogicalProperties());
+        PhysicalOlapTableSink<?> memoSink = (PhysicalOlapTableSink<?>) sink.withChildren(
+                ImmutableList.of(new GroupPlan(group)));
+        GroupExpression sinkExpression = new GroupExpression(memoSink, ImmutableList.of(group));
+        new Group(GroupId.createGenerator().getNextId(), sinkExpression, memoSink.getLogicalProperties());
+        assertMemoSinkProperty(expected, sinkExpression);
+    }
+
+    @Test
+    public void testDuplicateKeyStatisticsRangeAtPropertyDerivation() throws Exception {
+        PhysicalOlapTableSink<?> sink = getOlapTableSink(
+                "explain insert into int_range_target select k1, p from int_source");
+        // Keep the child output order: the partition column p is the second sink output.
+        LogicalProject<?> input = new LogicalProject<>(
+                ImmutableList.<NamedExpression>builder().addAll(sink.child().getOutput()).build(), sink.child());
+        Group group = new Group(GroupId.createGenerator().getNextId(), new GroupExpression(input),
+                input.getLogicalProperties());
+        PhysicalOlapTableSink<?> memoSink = (PhysicalOlapTableSink<?>) sink.withChildren(
+                ImmutableList.of(new GroupPlan(group)));
+        GroupExpression sinkExpression = new GroupExpression(memoSink, ImmutableList.of(group));
+        new Group(GroupId.createGenerator().getNextId(), sinkExpression, memoSink.getLogicalProperties());
+        Expression partitionSlot = input.getOutput().get(1);
+
+        // The min/max range covers two of the three partitions, whose bucket counts add up to the threshold.
+        group.setStatistics(new Statistics(100, ImmutableMap.of(partitionSlot,
+                new ColumnStatisticBuilder(100).setNdv(100).setNumNulls(0)
+                        .setMinExpr(new IntLiteral(1)).setMaxExpr(new IntLiteral(15)).build())));
+        assertMemoSinkProperty(PhysicalProperties.TABLET_ID_SHUFFLE, sinkExpression);
+        // A range inside one partition stays below the threshold.
+        group.setStatistics(new Statistics(100, ImmutableMap.of(partitionSlot,
+                new ColumnStatisticBuilder(100).setNdv(100).setNumNulls(0)
+                        .setMinExpr(new IntLiteral(1)).setMaxExpr(new IntLiteral(5)).build())));
+        assertMemoSinkProperty(PhysicalProperties.ANY, sinkExpression);
+        // Without min/max the NDV heuristic still decides.
+        group.setStatistics(new Statistics(100, ImmutableMap.of(partitionSlot,
+                new ColumnStatisticBuilder(100).setNdv(3).setNumNulls(0).build())));
         assertMemoSinkProperty(PhysicalProperties.TABLET_ID_SHUFFLE, sinkExpression);
     }
 
