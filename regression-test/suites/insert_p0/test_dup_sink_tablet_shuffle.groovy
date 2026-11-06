@@ -69,6 +69,7 @@ suite("test_dup_sink_tablet_shuffle") {
     sql "drop table if exists dup_shuffle_63"
     sql "drop table if exists dup_shuffle_64"
     sql "drop table if exists dup_shuffle_range"
+    sql "drop table if exists dup_shuffle_range_source"
     sql "drop table if exists dup_shuffle_auto_range"
     sql "drop table if exists dup_shuffle_random"
     sql "drop table if exists dup_shuffle_agg"
@@ -204,6 +205,59 @@ suite("test_dup_sink_tablet_shuffle") {
     }
     sql "insert into dup_shuffle_range values (1, '2026-08-01'), (2, '2026-08-04')"
     order_qt_range "select * from dup_shuffle_range"
+
+    // A predicate on the partition column pins the target partitions without any column statistics, so a
+    // filtered insert-select no longer pays for a shuffle it does not need.
+    sql """create table dup_shuffle_range_source (k int, dt date) duplicate key(k)
+        partition by range(dt) (partition p1 values less than ('2026-08-02'),
+        partition p2 values less than ('2026-08-03'), partition p3 values less than ('2026-08-04'),
+        partition p4 values less than ('2026-08-05'))
+        distributed by hash(k) buckets 1 properties("replication_num"="1")"""
+    sql """insert into dup_shuffle_range_source values
+        (1, '2026-08-01'), (2, '2026-08-02'), (3, '2026-08-03'), (4, '2026-08-04')"""
+    explain {
+        sql "insert into dup_shuffle_range select k, dt from dup_shuffle_range_source where dt = '2026-08-01'"
+        notContains "OLAP_TABLE_SINK_HASH_PARTITIONED"
+    }
+    explain {
+        sql "insert into dup_shuffle_range select k, dt from dup_shuffle_range_source where dt = '2026-08-04'"
+        contains "OLAP_TABLE_SINK_HASH_PARTITIONED"
+    }
+    explain {
+        sql("insert into dup_shuffle_range select k, dt from dup_shuffle_range_source "
+            + "where dt in ('2026-08-01', '2026-08-02')")
+        contains "OLAP_TABLE_SINK_HASH_PARTITIONED"
+    }
+    explain {
+        sql("insert into dup_shuffle_range select k, dt from dup_shuffle_range_source "
+            + "where dt between '2026-08-01' and '2026-08-01'")
+        notContains "OLAP_TABLE_SINK_HASH_PARTITIONED"
+    }
+    // A constant in the select list pins the partition for every row.
+    explain {
+        sql "insert into dup_shuffle_range select k, '2026-08-04' from dup_shuffle_source"
+        contains "OLAP_TABLE_SINK_HASH_PARTITIONED"
+    }
+    explain {
+        sql "insert into dup_shuffle_range select k, '2026-08-01' from dup_shuffle_source"
+        notContains "OLAP_TABLE_SINK_HASH_PARTITIONED"
+    }
+    // The source partition pruning bounds the target even when the predicate is not a single comparison.
+    explain {
+        sql("insert into dup_shuffle_range select k, dt from dup_shuffle_range_source "
+            + "where dt = '2026-08-01' or dt = '2026-08-02'")
+        contains "OLAP_TABLE_SINK_HASH_PARTITIONED"
+    }
+    explain {
+        sql("insert into dup_shuffle_range select k, dt from dup_shuffle_range_source "
+            + "where dt = '2026-08-01' or dt = '2026-08-01'")
+        notContains "OLAP_TABLE_SINK_HASH_PARTITIONED"
+    }
+    sql "insert into dup_shuffle_range select k, dt from dup_shuffle_range_source where dt = '2026-08-04'"
+    sql "insert into dup_shuffle_range select k, '2026-08-01' from dup_shuffle_source"
+    sql """insert into dup_shuffle_range select k, dt from dup_shuffle_range_source
+        where dt = '2026-08-01' or dt = '2026-08-02'"""
+    order_qt_range_derived "select * from dup_shuffle_range order by k, dt"
 
     // AUTO RANGE with date_trunc: the constant is truncated before matching, so a whole day is one partition.
     sql """create table dup_shuffle_auto_range (k int, dt datetime not null) duplicate key(k)
